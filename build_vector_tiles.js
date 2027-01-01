@@ -1,7 +1,10 @@
 /* eslint-disable no-console */
 const fs = require('fs/promises');
+const fsSync = require('fs');
 const path = require('path');
-const { Storage } = require('@google-cloud/storage');
+const readline = require('readline');
+const zlib = require('zlib');
+const { spawn } = require('child_process');
 const geojsonvtModule = require('geojson-vt');
 const vtpbfModule = require('vt-pbf');
 
@@ -12,7 +15,7 @@ const vtpbf = vtpbfModule && typeof vtpbfModule.fromGeojsonVt === 'function'
   ? vtpbfModule
   : vtpbfModule.default;
 
-// Optional streaming JSON parser to handle very large raw.json files without loading entire file
+// Optional streaming JSON parser fallback for legacy raw.json files
 let parserStream = null;
 let streamArray = null;
 let pickFilter = null;
@@ -26,60 +29,46 @@ try {
   pickFilter = null;
 }
 
-
 const BASE_DIR = path.resolve(process.env.APP_DIR || __dirname);
 const TMP_DIR = path.resolve(process.env.TMP_DIR || '/tmp');
 const WFS_DIR = path.join(TMP_DIR, 'public', 'data', 'wfs');
 const MVT_DIR = path.join(TMP_DIR, 'public', 'data', 'mvt');
-const GCS_BUCKET = process.env.GCS_BUCKET || 'my-gcs-bucket';
+const GCS_BUCKET = process.env.GCS_BUCKET || 'road-sign-factory-asset';
 const GCS_OBJECT = process.env.GCS_OBJECT || 'public/data/mvt/manifest.json';
 const MVT_MANIFEST_PATH = path.join(MVT_DIR, 'manifest.json');
 const MVT_MANIFEST_GCS_URI = `gs://${GCS_BUCKET}/${GCS_OBJECT}`;
-const storage = new Storage();
-const { spawn } = require('child_process');
 
 const MIN_ZOOM = Number.parseInt(process.env.MVT_MIN_ZOOM || '12', 10);
 const MAX_ZOOM = Number.parseInt(process.env.MVT_MAX_ZOOM || '18', 10);
+const TARGET_ZOOM = Number.parseInt(process.env.MVT_TARGET_ZOOM || '18', 10);
+const GZIP_TILES = process.env.GCS_GZIP_TILES !== '0';
 
-// Define three detail tiers with tuned geojson-vt options:
-// - low: coarse simplification for low zooms
-// - mid: balanced simplification for medium zooms
-// - high: minimal simplification for high zooms (preserve line detail)
-const TILE_INDEX_SETS = {
-  low: {
-    // coarse: higher tolerance -> fewer vertices (lower zooms don't need high detail)
-    tolerance: 6,
-    extent: 4096,
-    buffer: 64,
-    lineMetrics: false,
-    generateId: false,
-    maxZoom: 8,
-    indexMaxZoom: 6,
-    indexMaxPoints: 100000,
-  },
-  mid: {
-    // balanced simplification for medium zoom levels
-    tolerance: 2,
-    extent: 4096,
-    buffer: 64,
-    lineMetrics: false,
-    generateId: false,
-    maxZoom: 12,
-    indexMaxZoom: 10,
-    indexMaxPoints: 200000,
-  },
-  high: {
-    // preserve detail: very small tolerance to keep all line segments at high zoom
-    tolerance: 0.1,
-    extent: 4096,
-    buffer: 64,
-    lineMetrics: false,
-    generateId: false,
-    maxZoom: 22,
-    indexMaxZoom: 18,
-    indexMaxPoints: 500000,
-  },
+// Bounded memory budgets so the builder fits comfortably in a 1-2 GiB Cloud Run container
+const IN_MEMORY_LIMIT_BYTES = Math.max(4, Number(process.env.MVT_IN_MEMORY_LIMIT_MB) || 32) * 1024 * 1024;
+const SPILL_FLUSH_BYTES = Math.max(2, Number(process.env.MVT_SPILL_FLUSH_MB) || 8) * 1024 * 1024;
+
+// Minimal simplification for high zooms (preserve line detail).
+// indexMaxZoom: 0 + indexMaxPoints: 0 makes geojson-vt drill down lazily along
+// only the requested (z, x, y) tile path instead of pre-indexing all sibling quadrants.
+const HIGH_DETAIL_INDEX_OPTIONS = {
+  tolerance: 0.1,
+  extent: 4096,
+  buffer: 64,
+  lineMetrics: false,
+  generateId: false,
+  maxZoom: TARGET_ZOOM,
+  indexMaxZoom: 0,
+  indexMaxPoints: 0,
 };
+
+let storageClient = null;
+function getStorageClient() {
+  if (!storageClient) {
+    const { Storage } = require('@google-cloud/storage');
+    storageClient = new Storage();
+  }
+  return storageClient;
+}
 
 function assertZoomRange(minZoom, maxZoom) {
   if (!Number.isFinite(minZoom) || !Number.isFinite(maxZoom)) {
@@ -104,63 +93,35 @@ function toTileY(lat, z) {
   );
 }
 
-function updateBounds(bounds, lon, lat) {
-  if (lon < bounds.minLon) bounds.minLon = lon;
-  if (lon > bounds.maxLon) bounds.maxLon = lon;
-  if (lat < bounds.minLat) bounds.minLat = lat;
-  if (lat > bounds.maxLat) bounds.maxLat = lat;
-}
-
-function roundCoordValue(value) {
-  return Math.round(value * 1000000) / 1000000;
-}
-
-function roundGeometryCoordinates(coords) {
-  if (!Array.isArray(coords) || coords.length === 0) return coords;
-  if (typeof coords[0] === 'number' && typeof coords[1] === 'number') {
-    coords[0] = roundCoordValue(coords[0]);
-    coords[1] = roundCoordValue(coords[1]);
-    return coords;
-  }
-  for (const child of coords) {
-    roundGeometryCoordinates(child);
-  }
-  return coords;
-}
-
 function collectBoundsFromCoords(coords, bounds) {
   if (!Array.isArray(coords) || coords.length === 0) return;
   if (typeof coords[0] === 'number' && typeof coords[1] === 'number') {
-    updateBounds(bounds, coords[0], coords[1]);
+    const lon = coords[0];
+    const lat = coords[1];
+    if (lon < bounds.minLon) bounds.minLon = lon;
+    if (lon > bounds.maxLon) bounds.maxLon = lon;
+    if (lat < bounds.minLat) bounds.minLat = lat;
+    if (lat > bounds.maxLat) bounds.maxLat = lat;
     return;
   }
-  for (const child of coords) {
-    collectBoundsFromCoords(child, bounds);
+  for (let i = 0; i < coords.length; i += 1) {
+    collectBoundsFromCoords(coords[i], bounds);
   }
 }
 
-function getFeatureCollectionBounds(featureCollection) {
+function getFeatureBounds(feature) {
+  const geom = feature && feature.geometry;
+  if (!geom || !geom.coordinates) return null;
   const bounds = {
     minLon: Number.POSITIVE_INFINITY,
     minLat: Number.POSITIVE_INFINITY,
     maxLon: Number.NEGATIVE_INFINITY,
     maxLat: Number.NEGATIVE_INFINITY,
   };
-
-  const features = Array.isArray(featureCollection.features)
-    ? featureCollection.features
-    : [];
-
-  for (const feature of features) {
-    const geom = feature && feature.geometry;
-    if (!geom || !geom.coordinates) continue;
-    collectBoundsFromCoords(geom.coordinates, bounds);
-  }
-
+  collectBoundsFromCoords(geom.coordinates, bounds);
   if (!Number.isFinite(bounds.minLon) || !Number.isFinite(bounds.minLat)) {
     return null;
   }
-
   return bounds;
 }
 
@@ -188,7 +149,7 @@ function formatBuildDate(date = new Date()) {
 async function readGcsJson(uri) {
   const match = /^gs:\/\/([^/]+)\/(.+)$/.exec(uri);
   if (!match) throw new Error(`Invalid Google Cloud Storage URI: ${uri}`);
-  const [contents] = await storage.bucket(match[1]).file(match[2]).download();
+  const [contents] = await getStorageClient().bucket(match[1]).file(match[2]).download();
   return JSON.parse(contents.toString('utf8'));
 }
 
@@ -212,241 +173,351 @@ async function removeDirContents(dirPath) {
   await fs.rm(dirPath, { recursive: true, force: true });
 }
 
-async function buildLayerTiles(layerDirName, minZoom, maxZoom) {
-  const rawPath = path.join(WFS_DIR, layerDirName, 'raw.json');
-  const hasRaw = await fileExists(rawPath);
-  if (!hasRaw) {
-    return { skipped: true, reason: 'missing raw.json', layerDirName };
+async function resolveInputFile(layerWfsDir) {
+  for (const name of ['raw.ndjson.gz', 'raw.ndjson', 'raw.json']) {
+    const candidate = path.join(layerWfsDir, name);
+    if (await fileExists(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function* iterateInputFeatures(inputPath) {
+  if (inputPath.endsWith('.ndjson.gz') || inputPath.endsWith('.ndjson')) {
+    const isGzipped = inputPath.endsWith('.gz');
+    const rs = fsSync.createReadStream(inputPath, { highWaterMark: 256 * 1024 });
+    const lineStream = isGzipped ? zlib.createGunzip() : rs;
+    if (isGzipped) {
+      rs.on('error', (err) => lineStream.destroy(err));
+      rs.pipe(lineStream);
+    } else {
+      rs.setEncoding('utf8');
+    }
+    const rl = readline.createInterface({ input: lineStream, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        if (!line) continue;
+        let feature;
+        try {
+          feature = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        yield { feature, rawLine: line };
+      }
+    } finally {
+      rl.close();
+      if (isGzipped) {
+        lineStream.destroy();
+      }
+      rs.destroy();
+    }
+    return;
   }
 
-  // Stream or parse the GeoJSON depending on availability and file size
-  const stats = { featureCount: 0, featureTypes: {} };
-  const typeName = typeNameFromDirName(layerDirName);
-  const mvtLayerName = normalizeMvtLayerName(typeName);
-  let bounds = null;
-  // prepare index input placeholder (streaming path will leave features empty)
-  let indexInput = { type: 'FeatureCollection', features: [] };
+  const rawJsonPath = inputPath;
+  if (!(await fileExists(rawJsonPath))) {
+    return;
+  }
 
-  const rawStat = await fs.stat(rawPath).catch(() => null);
-  const useStream = parserStream && streamArray && pickFilter && rawStat && rawStat.size > 50 * 1024 * 1024;
-
-  // Prepare output directories early so streaming branch can write tmp files
-  const buildDate = process.env.MVT_BUILD_DATE || formatBuildDate();
-  const buildRootDir = path.join(MVT_DIR, buildDate);
-  const outLayerDir = path.join(buildRootDir, layerDirName);
-  await removeDirContents(outLayerDir);
-  const zTarget = 18;
-  const tmpLayerDir = path.join(outLayerDir, 'tmp', String(zTarget));
-  await ensureDir(tmpLayerDir);
+  const rawStat = await fs.stat(rawJsonPath);
+  const useStream = parserStream && streamArray && pickFilter && rawStat.size > IN_MEMORY_LIMIT_BYTES;
 
   if (useStream) {
-    // Stream features and write per-tile NDJSON files directly
-    const zTarget = 18;
-    const tmpLayerDir = path.join(outLayerDir, 'tmp', String(zTarget));
-    await ensureDir(tmpLayerDir);
+    const rs = fsSync.createReadStream(rawJsonPath, { encoding: 'utf8', highWaterMark: 256 * 1024 });
+    const pipeline = rs
+      .pipe(parserStream())
+      .pipe(pickFilter({ filter: 'features' }))
+      .pipe(streamArray());
 
-    const boundsCandidate = { minLon: Infinity, minLat: Infinity, maxLon: -Infinity, maxLat: -Infinity };
-
-    await new Promise((resolve, reject) => {
-      const fsSync = require('fs');
-      const rs = fsSync.createReadStream(rawPath, { encoding: 'utf8' });
-      const pipeline = rs.pipe(parserStream()).pipe(pickFilter({ filter: 'features' })).pipe(streamArray());
-      pipeline.on('data', async ({ value }) => {
-        const feature = value;
-        stats.featureCount += 1;
-        const geomType = feature && feature.geometry && feature.geometry.type ? feature.geometry.type : 'unknown';
-        stats.featureTypes[geomType] = (stats.featureTypes[geomType] || 0) + 1;
-
-        const fb = (function getFeatureBoundsLocal(feature) {
-          const geom = feature && feature.geometry;
-          if (!geom || !geom.coordinates) return null;
-          const b = { minLon: Infinity, minLat: Infinity, maxLon: -Infinity, maxLat: -Infinity };
-          function collect(c) {
-            if (!Array.isArray(c)) return;
-            if (typeof c[0] === 'number' && typeof c[1] === 'number') {
-              const lon = c[0]; const lat = c[1];
-              if (lon < b.minLon) b.minLon = lon;
-              if (lon > b.maxLon) b.maxLon = lon;
-              if (lat < b.minLat) b.minLat = lat;
-              if (lat > b.maxLat) b.maxLat = lat;
-              return;
-            }
-            for (const ch of c) collect(ch);
-          }
-          collect(geom.coordinates);
-          if (!isFinite(b.minLon)) return null;
-          return b;
-        })(feature);
-
-        if (!fb) return;
-        if (fb.minLon < boundsCandidate.minLon) boundsCandidate.minLon = fb.minLon;
-        if (fb.maxLon > boundsCandidate.maxLon) boundsCandidate.maxLon = fb.maxLon;
-        if (fb.minLat < boundsCandidate.minLat) boundsCandidate.minLat = fb.minLat;
-        if (fb.maxLat > boundsCandidate.maxLat) boundsCandidate.maxLat = fb.maxLat;
-
-        const minX = toTileX(fb.minLon, zTarget);
-        const maxX = toTileX(fb.maxLon, zTarget);
-        const minY = toTileY(fb.maxLat, zTarget);
-        const maxY = toTileY(fb.minLat, zTarget);
-
-        for (let x = minX; x <= maxX; x += 1) {
-          for (let y = minY; y <= maxY; y += 1) {
-            const filePath = path.join(tmpLayerDir, `${x}_${y}.ndjson`);
-            try { await fs.appendFile(filePath, `${JSON.stringify(feature)}\n`, 'utf8'); } catch (e) { }
-          }
-        }
-      });
-      pipeline.on('end', () => resolve());
-      pipeline.on('error', (err) => reject(err));
-    });
-
-    bounds = Number.isFinite(boundsCandidate.minLon) ? boundsCandidate : null;
-    console.log(`  Feature types: ${JSON.stringify(stats.featureTypes)}`);
-    // signal that tmp per-tile files were produced; indexInput remains empty
-  } else {
-    // Small file fallback: read & parse whole JSON
-    let rawText = await fs.readFile(rawPath, 'utf8');
-    let featureCollection = JSON.parse(rawText);
-    rawText = null; // Clear memory after parsing
-    let features = Array.isArray(featureCollection.features) ? featureCollection.features : [];
-    const featureCount = features.length;
-
-    if (featureCount === 0) {
-      featureCollection = null;
-      features = null;
-      return { skipped: true, reason: 'empty features', layerDirName };
-    }
-
-    // Log feature types for debugging line loss issues
-    const featureTypes = {};
-    features.forEach((f) => {
-      const geomType = f && f.geometry && f.geometry.type ? f.geometry.type : 'unknown';
-      featureTypes[geomType] = (featureTypes[geomType] || 0) + 1;
-    });
-    console.log(`  Feature types: ${JSON.stringify(featureTypes)}`);
-
-    bounds = getFeatureCollectionBounds(featureCollection);
-    if (!bounds) {
-      console.log(`  ERROR: No valid geometry bounds found for ${layerDirName}. Feature details:`, featureTypes);
-      featureCollection = null;
-      features = null;
-      return { skipped: true, reason: 'no valid geometry bounds', layerDirName };
-    }
-
-    indexInput.features = featureCollection.features;
-    featureCollection = null;
-    features = null;
-  }
-
-  const nByZoom = {};
-  let tilesWritten = 0;
-
-  // Build a single high-detail index once and reuse for all zooms to reduce memory spikes
-  const indexOptions = Object.assign({}, TILE_INDEX_SETS.high);
-
-  // Only build tiles at zoom 18 to reduce processing and memory usage
-
-  function getFeatureBounds(feature) {
-    const geom = feature && feature.geometry;
-    if (!geom || !geom.coordinates) return null;
-    const bounds = { minLon: Infinity, minLat: Infinity, maxLon: -Infinity, maxLat: -Infinity };
-
-    function collect(coords) {
-      if (!Array.isArray(coords)) return;
-      if (typeof coords[0] === 'number' && typeof coords[1] === 'number') {
-        const lon = coords[0];
-        const lat = coords[1];
-        if (lon < bounds.minLon) bounds.minLon = lon;
-        if (lon > bounds.maxLon) bounds.maxLon = lon;
-        if (lat < bounds.minLat) bounds.minLat = lat;
-        if (lat > bounds.maxLat) bounds.maxLat = lat;
-        return;
+    // `for await` applies proper stream backpressure (unlike `pipeline.on('data', async ...)`).
+    for await (const { value } of pipeline) {
+      if (value) {
+        yield { feature: value, rawLine: null };
       }
-      for (const c of coords) collect(c);
     }
-
-    collect(geom.coordinates);
-    if (!isFinite(bounds.minLon)) return null;
-    return bounds;
+    return;
   }
 
-  // Stream features into per-tile NDJSON files at zTarget
-  for (const feature of indexInput.features) {
+  let rawText = await fs.readFile(rawJsonPath, 'utf8');
+  let featureCollection = JSON.parse(rawText);
+  rawText = null;
+  const features = Array.isArray(featureCollection && featureCollection.features)
+    ? featureCollection.features
+    : [];
+  featureCollection = null;
+
+  for (let i = 0; i < features.length; i += 1) {
+    const feature = features[i];
+    features[i] = null;
+    if (feature) {
+      yield { feature, rawLine: null };
+    }
+  }
+}
+
+async function flushPendingWrites(pendingWrites, tmpLayerDir) {
+  if (pendingWrites.size === 0) return;
+  await ensureDir(tmpLayerDir);
+  for (const [tileKey, lines] of pendingWrites.entries()) {
+    const filePath = path.join(tmpLayerDir, `${tileKey}.ndjson`);
+    await fs.appendFile(filePath, `${lines.join('\n')}\n`, 'utf8');
+  }
+  pendingWrites.clear();
+}
+
+async function writeTilePbf({
+  tileFeatures,
+  mvtLayerName,
+  zTarget,
+  x,
+  y,
+  outLayerDir,
+  createdDirs,
+}) {
+  const smallCollection = { type: 'FeatureCollection', features: tileFeatures };
+  const smallIndex = geojsonvt(smallCollection, HIGH_DETAIL_INDEX_OPTIONS);
+  const tile = smallIndex.getTile(zTarget, x, y);
+  if (!tile || !tile.features || tile.features.length === 0) {
+    return null;
+  }
+
+  const rawBuffer = Buffer.from(vtpbf.fromGeojsonVt({ [mvtLayerName]: tile }));
+  const outputBuffer = GZIP_TILES ? zlib.gzipSync(rawBuffer, { level: 6 }) : rawBuffer;
+  const tileDir = path.join(outLayerDir, String(zTarget), String(x));
+  if (!createdDirs.has(tileDir)) {
+    await ensureDir(tileDir);
+    createdDirs.add(tileDir);
+  }
+  const tilePath = path.join(tileDir, `${y}.pbf`);
+  await fs.writeFile(tilePath, outputBuffer);
+
+  return {
+    rawBytes: rawBuffer.length,
+    writtenBytes: outputBuffer.length,
+  };
+}
+
+async function buildLayerTiles(layerDirName, minZoom, maxZoom, buildDateOverride) {
+  const layerWfsDir = path.join(WFS_DIR, layerDirName);
+  const inputPath = await resolveInputFile(layerWfsDir);
+  if (!inputPath) {
+    return { skipped: true, reason: 'missing raw.ndjson.gz/raw.ndjson/raw.json', layerDirName };
+  }
+
+  const typeName = typeNameFromDirName(layerDirName);
+  const mvtLayerName = normalizeMvtLayerName(typeName);
+  const buildDate = buildDateOverride || process.env.MVT_BUILD_DATE || formatBuildDate();
+  const buildRootDir = path.join(MVT_DIR, buildDate);
+  const outLayerDir = path.join(buildRootDir, layerDirName);
+  const zTarget = TARGET_ZOOM;
+  const tmpRootDir = path.join(outLayerDir, 'tmp');
+  const tmpLayerDir = path.join(tmpRootDir, String(zTarget));
+
+  await removeDirContents(outLayerDir);
+
+  const stats = { featureCount: 0, featureTypes: {} };
+  const layerBounds = {
+    minLon: Number.POSITIVE_INFINITY,
+    minLat: Number.POSITIVE_INFINITY,
+    maxLon: Number.NEGATIVE_INFINITY,
+    maxLat: Number.NEGATIVE_INFINITY,
+  };
+
+  // Hybrid strategy:
+  // - Layers under IN_MEMORY_LIMIT_BYTES keep tile buckets directly in memory
+  //   (zero temp .ndjson files, zero JSON re-serialization/re-parsing).
+  // - Larger layers spill cleanly into batched per-tile .ndjson files with bounded RAM.
+  let spilled = false;
+  let estimatedInMemoryBytes = 0;
+  const inMemoryBuckets = new Map();
+  const pendingWrites = new Map();
+  let pendingWriteBytes = 0;
+
+  async function spillInMemoryToDisk() {
+    await ensureDir(tmpLayerDir);
+    for (const [tileKey, features] of inMemoryBuckets.entries()) {
+      const lines = new Array(features.length);
+      for (let i = 0; i < features.length; i += 1) {
+        lines[i] = JSON.stringify(features[i]);
+      }
+      const filePath = path.join(tmpLayerDir, `${tileKey}.ndjson`);
+      await fs.appendFile(filePath, `${lines.join('\n')}\n`, 'utf8');
+    }
+    inMemoryBuckets.clear();
+    estimatedInMemoryBytes = 0;
+    spilled = true;
+  }
+
+  for await (const { feature, rawLine } of iterateInputFeatures(inputPath)) {
+    stats.featureCount += 1;
+    const geomType = feature && feature.geometry && feature.geometry.type
+      ? feature.geometry.type
+      : 'unknown';
+    stats.featureTypes[geomType] = (stats.featureTypes[geomType] || 0) + 1;
+
     const fb = getFeatureBounds(feature);
     if (!fb) continue;
-    //if (feature && feature.geometry && feature.geometry.coordinates) {
-    //  roundGeometryCoordinates(feature.geometry.coordinates);
-    //}
+
+    if (fb.minLon < layerBounds.minLon) layerBounds.minLon = fb.minLon;
+    if (fb.maxLon > layerBounds.maxLon) layerBounds.maxLon = fb.maxLon;
+    if (fb.minLat < layerBounds.minLat) layerBounds.minLat = fb.minLat;
+    if (fb.maxLat > layerBounds.maxLat) layerBounds.maxLat = fb.maxLat;
+
     const minX = toTileX(fb.minLon, zTarget);
     const maxX = toTileX(fb.maxLon, zTarget);
     const minY = toTileY(fb.maxLat, zTarget);
     const maxY = toTileY(fb.minLat, zTarget);
+    const tileSpanCount = (maxX - minX + 1) * (maxY - minY + 1);
 
-    for (let x = minX; x <= maxX; x += 1) {
-      for (let y = minY; y <= maxY; y += 1) {
-        const filePath = path.join(tmpLayerDir, `${x}_${y}.ndjson`);
-        // Append feature as one JSON line
-        try {
-          await fs.appendFile(filePath, `${JSON.stringify(feature)}\n`, 'utf8');
-        } catch (e) {
-          // ignore write errors per tile to keep going
+    if (!spilled) {
+      const approxBytes = rawLine ? Buffer.byteLength(rawLine, 'utf8') : 256;
+      estimatedInMemoryBytes += approxBytes + tileSpanCount * 64;
+      if (estimatedInMemoryBytes > IN_MEMORY_LIMIT_BYTES) {
+        await spillInMemoryToDisk();
+      }
+    }
+
+    if (!spilled) {
+      for (let x = minX; x <= maxX; x += 1) {
+        for (let y = minY; y <= maxY; y += 1) {
+          const tileKey = `${x}_${y}`;
+          let bucket = inMemoryBuckets.get(tileKey);
+          if (!bucket) {
+            bucket = [];
+            inMemoryBuckets.set(tileKey, bucket);
+          }
+          bucket.push(feature);
         }
+      }
+    } else {
+      const serialized = rawLine || JSON.stringify(feature);
+      const lineBytes = Buffer.byteLength(serialized, 'utf8') + 1;
+      for (let x = minX; x <= maxX; x += 1) {
+        for (let y = minY; y <= maxY; y += 1) {
+          const tileKey = `${x}_${y}`;
+          let lines = pendingWrites.get(tileKey);
+          if (!lines) {
+            lines = [];
+            pendingWrites.set(tileKey, lines);
+          }
+          lines.push(serialized);
+          pendingWriteBytes += lineBytes;
+        }
+      }
+      if (pendingWriteBytes >= SPILL_FLUSH_BYTES) {
+        await flushPendingWrites(pendingWrites, tmpLayerDir);
+        pendingWriteBytes = 0;
       }
     }
   }
 
-  // Free the large feature array to help GC
-  try { indexInput.features = null; } catch (e) {}
-
-  // Read each per-tile NDJSON file, build a tiny index, and emit the pbf
-  const tmpFiles = await fs.readdir(tmpLayerDir).catch(() => []);
-  for (const fname of tmpFiles) {
-    if (!fname.endsWith('.ndjson')) continue;
-    const [xStr, yWithExt] = fname.split('_');
-    const yStr = (yWithExt || '').replace('.ndjson', '');
-    const x = Number(xStr);
-    const y = Number(yStr);
-    const filePath = path.join(tmpLayerDir, fname);
-    const fileText = await fs.readFile(filePath, 'utf8').catch(() => '');
-    const lines = fileText.split('\n').filter(Boolean);
-    const tileFeatures = lines.map((l) => {
-      try { return JSON.parse(l); } catch (e) { return null; }
-    }).filter(Boolean);
-
-    if (tileFeatures.length === 0) {
-      await fs.unlink(filePath).catch(() => {});
-      continue;
-    }
-
-    const smallCollection = { type: 'FeatureCollection', features: tileFeatures };
-    const smallIndex = geojsonvt(smallCollection, { tolerance: indexOptions.tolerance, extent: indexOptions.extent, buffer: indexOptions.buffer, maxZoom: zTarget, indexMaxZoom: zTarget });
-    const tile = smallIndex.getTile(zTarget, x, y);
-    if (!tile || !tile.features || tile.features.length === 0) {
-      await fs.unlink(filePath).catch(() => {});
-      continue;
-    }
-
-    const tileBuffer = vtpbf.fromGeojsonVt({ [mvtLayerName]: tile });
-    const tilePath = path.join(outLayerDir, String(zTarget), String(x), `${y}.pbf`);
-    await ensureDir(path.dirname(tilePath));
-    await fs.writeFile(tilePath, tileBuffer);
-    tilesWritten += 1;
-    nByZoom[zTarget] = (nByZoom[zTarget] || 0) + 1;
-
-    // delete the temp file to free disk and reduce later reads
-    await fs.unlink(filePath).catch(() => {});
+  if (spilled && pendingWrites.size > 0) {
+    await flushPendingWrites(pendingWrites, tmpLayerDir);
+    pendingWriteBytes = 0;
   }
 
-  // remove tmp dir if empty
-  try { await fs.rmdir(tmpLayerDir); } catch (e) {}
+  // Free raw input file from /tmp (tmpfs RAM) before writing .pbf tiles.
+  if (process.env.MVT_DELETE_INPUT_AFTER_READ === '1') {
+    await fs.unlink(inputPath).catch(() => {});
+  }
 
-  // Determine final feature count and types depending on whether we streamed or parsed
-  const finalFeatureCount = (typeof stats !== 'undefined' && stats.featureCount) ? stats.featureCount : (Array.isArray(indexInput.features) ? indexInput.features.length : 0);
-  const finalFeatureTypes = (typeof stats !== 'undefined' && stats.featureTypes && Object.keys(stats.featureTypes).length > 0)
-    ? stats.featureTypes
-    : (typeof featureTypes !== 'undefined' ? featureTypes : {});
+  if (stats.featureCount === 0) {
+    await removeDirContents(outLayerDir);
+    return { skipped: true, reason: 'empty features', layerDirName };
+  }
 
-  console.log(`  Zoom ${zTarget}: wrote ${nByZoom[zTarget] || 0} tiles from ${finalFeatureCount} features`);
+  const bounds = Number.isFinite(layerBounds.minLon) ? layerBounds : null;
+  console.log(`  Feature types: ${JSON.stringify(stats.featureTypes)}`);
+  if (!bounds) {
+    console.log(`  ERROR: No valid geometry bounds found for ${layerDirName}. Feature details:`, stats.featureTypes);
+    await removeDirContents(outLayerDir);
+    return { skipped: true, reason: 'no valid geometry bounds', layerDirName };
+  }
+
+  const nByZoom = {};
+  let tilesWritten = 0;
+  let totalRawBytes = 0;
+  let totalWrittenBytes = 0;
+  const createdDirs = new Set();
+
+  if (!spilled) {
+    for (const [tileKey, tileFeatures] of inMemoryBuckets.entries()) {
+      inMemoryBuckets.delete(tileKey);
+      if (tileFeatures.length === 0) continue;
+      const sep = tileKey.indexOf('_');
+      const x = Number(tileKey.slice(0, sep));
+      const y = Number(tileKey.slice(sep + 1));
+      const written = await writeTilePbf({
+        tileFeatures,
+        mvtLayerName,
+        zTarget,
+        x,
+        y,
+        outLayerDir,
+        createdDirs,
+      });
+      if (written) {
+        tilesWritten += 1;
+        totalRawBytes += written.rawBytes;
+        totalWrittenBytes += written.writtenBytes;
+        nByZoom[zTarget] = (nByZoom[zTarget] || 0) + 1;
+      }
+    }
+  } else {
+    const tmpFiles = await fs.readdir(tmpLayerDir).catch(() => []);
+    for (const fname of tmpFiles) {
+      if (!fname.endsWith('.ndjson')) continue;
+      const base = fname.slice(0, -'.ndjson'.length);
+      const sep = base.indexOf('_');
+      const x = Number(base.slice(0, sep));
+      const y = Number(base.slice(sep + 1));
+      const filePath = path.join(tmpLayerDir, fname);
+
+      const fileText = await fs.readFile(filePath, 'utf8').catch(() => '');
+      // Delete spilled file immediately after reading to free /tmp RAM
+      await fs.unlink(filePath).catch(() => {});
+
+      const lines = fileText.split('\n');
+      const tileFeatures = [];
+      for (let i = 0; i < lines.length; i += 1) {
+        if (!lines[i]) continue;
+        try {
+          tileFeatures.push(JSON.parse(lines[i]));
+        } catch {
+          // ignore malformed line
+        }
+      }
+
+      if (tileFeatures.length === 0) continue;
+
+      const written = await writeTilePbf({
+        tileFeatures,
+        mvtLayerName,
+        zTarget,
+        x,
+        y,
+        outLayerDir,
+        createdDirs,
+      });
+      if (written) {
+        tilesWritten += 1;
+        totalRawBytes += written.rawBytes;
+        totalWrittenBytes += written.writtenBytes;
+        nByZoom[zTarget] = (nByZoom[zTarget] || 0) + 1;
+      }
+    }
+    await removeDirContents(tmpRootDir);
+  }
+
+  const compressionInfo = GZIP_TILES && totalRawBytes > 0
+    ? ` (${Math.round((1 - totalWrittenBytes / totalRawBytes) * 100)}% gzip savings, ${(totalWrittenBytes / 1024).toFixed(1)} KiB)`
+    : '';
+  console.log(
+    `  Zoom ${zTarget}: wrote ${nByZoom[zTarget] || 0} tiles from ${stats.featureCount} features`
+    + `${spilled ? ' [spilled]' : ' [in-memory]'}${compressionInfo}`
+  );
 
   return {
     skipped: false,
@@ -454,64 +525,98 @@ async function buildLayerTiles(layerDirName, minZoom, maxZoom) {
     typeName,
     mvtLayerName,
     buildDate,
-    featureCount: finalFeatureCount,
-    featureTypes: finalFeatureTypes,
+    featureCount: stats.featureCount,
+    featureTypes: stats.featureTypes,
     bounds,
     minZoom,
     maxZoom,
     tilesWritten,
     tilesByZoom: nByZoom,
+    gzipped: GZIP_TILES,
+    rawBytes: totalRawBytes,
+    writtenBytes: totalWrittenBytes,
     outputDir: path.relative(BASE_DIR, outLayerDir).replace(/\\/g, '/'),
   };
+}
+
+function getArgValue(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && process.argv.length > idx + 1) {
+    return process.argv[idx + 1];
+  }
+  return null;
 }
 
 async function main() {
   assertZoomRange(MIN_ZOOM, MAX_ZOOM);
   await ensureDir(MVT_DIR);
 
+  const singleLayer = getArgValue('--single');
+  const buildDateArg = getArgValue('--build-date');
+  const resultFileArg = getArgValue('--result-file');
+
+  if (singleLayer) {
+    console.log(`Running single-layer build for ${singleLayer}`);
+    const res = await buildLayerTiles(singleLayer, MIN_ZOOM, MAX_ZOOM, buildDateArg);
+    if (resultFileArg) {
+      await ensureDir(path.dirname(resultFileArg));
+      await fs.writeFile(resultFileArg, `${JSON.stringify(res)}\n`, 'utf8');
+    }
+    console.log(
+      res.skipped
+        ? `skipped: ${res.reason}`
+        : `wrote ${res.tilesWritten} tiles from ${res.featureCount} features`
+    );
+    return;
+  }
+
   const startedAt = new Date().toISOString();
-  const buildDate = formatBuildDate(new Date(startedAt));
+  const buildDate = buildDateArg || process.env.MVT_BUILD_DATE || formatBuildDate(new Date(startedAt));
   const buildRootDir = path.join(MVT_DIR, buildDate);
   await ensureDir(buildRootDir);
   const layerDirs = await listLayerDirs();
   console.log(`Building vector tiles for ${layerDirs.length} layer directories...`);
-  console.log(`Zoom range: ${MIN_ZOOM}-${MAX_ZOOM}`);
+  console.log(`Zoom range: ${MIN_ZOOM}-${MAX_ZOOM} (target z${TARGET_ZOOM})`);
   console.log(`Build date: ${buildDate}`);
 
-  // CLI single-layer mode: if script called with `--single <layerDir>` process just that layer
-  const singleArgIndex = process.argv.indexOf('--single');
-  if (singleArgIndex !== -1 && process.argv.length > singleArgIndex + 1) {
-    const singleLayer = process.argv[singleArgIndex + 1];
-    console.log(`Running single-layer build for ${singleLayer}`);
-    const res = await buildLayerTiles(singleLayer, MIN_ZOOM, MAX_ZOOM);
-    console.log(res.skipped ? `skipped: ${res.reason}` : `wrote ${res.tilesWritten} tiles from ${res.featureCount} features`);
-    return;
-  }
-
   const results = [];
+  const childMaxOldSpaceMb = Math.max(256, Number(process.env.BUILD_MVT_MEM) || 768);
 
-  // Process each layer in a fresh Node process to bound memory per-layer
+  // Process each layer in a fresh Node process so V8 releases all OS memory between layers
   for (const layerDirName of layerDirs) {
     console.log(`- ${layerDirName}`);
-    // Spawn a child process that runs this script in single-layer mode
+    const resultFilePath = path.join(buildRootDir, `.result_${layerDirName}.json`);
     const args = [
-      `--max-old-space-size=${Math.max(2048, Number(process.env.BUILD_MVT_MEM) || 7168)}`,
+      `--max-old-space-size=${childMaxOldSpaceMb}`,
       path.join(__dirname, 'build_vector_tiles.js'),
       '--single',
       layerDirName,
+      '--build-date',
+      buildDate,
+      '--result-file',
+      resultFilePath,
     ];
 
-    const node = process.execPath; // path to node
+    const node = process.execPath;
     await new Promise((resolve) => {
-      const child = spawn(node, args, { cwd: BASE_DIR, stdio: 'inherit', env: { ...process.env, MVT_BUILD_DATE: buildDate } });
-      child.on('close', (code) => {
+      const child = spawn(node, args, {
+        cwd: BASE_DIR,
+        stdio: 'inherit',
+        env: { ...process.env, MVT_BUILD_DATE: buildDate },
+      });
+      child.on('close', async (code) => {
         if (code !== 0) {
           console.error(`  child process for ${layerDirName} exited with ${code}`);
           results.push({ skipped: true, layerDirName, reason: `child exit ${code}` });
         } else {
-          // Success - the child already printed summary
-          results.push({ skipped: false, layerDirName });
+          try {
+            const rawRes = await fs.readFile(resultFilePath, 'utf8');
+            results.push(JSON.parse(rawRes));
+          } catch {
+            results.push({ skipped: false, layerDirName });
+          }
         }
+        await fs.unlink(resultFilePath).catch(() => {});
         resolve();
       });
     });
@@ -541,23 +646,23 @@ async function main() {
   try {
     const existingManifest = await readGcsJson(MVT_MANIFEST_GCS_URI);
     if (Array.isArray(existingManifest.builds)) {
-      manifest.builds = existingManifest.builds;
+      manifest.builds = existingManifest.builds.filter((b) => b && b.buildDate !== buildDate);
     }
   } catch (e) {
     // Manifest doesn't exist or is invalid, start with empty builds list
   }
 
-  // Add current build to history
   manifest.builds.push({
-    buildDate: buildDate,
+    buildDate,
     generatedAt: metadata.generatedAt,
     outputRoot: metadata.outputRoot,
     layers: metadata.layers,
   });
 
-  // Keep history manageable (e.g., last 10 builds)
-  if (manifest.builds.length > 10) {
-    manifest.builds = manifest.builds.slice(-10);
+  const retainBuilds = Number.parseInt(process.env.GCS_RETAIN_BUILDS || '2', 10);
+  const historyLimit = Number.isFinite(retainBuilds) && retainBuilds > 0 ? retainBuilds : 10;
+  if (manifest.builds.length > historyLimit) {
+    manifest.builds = manifest.builds.slice(-historyLimit);
   }
 
   await fs.writeFile(MVT_MANIFEST_PATH, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');

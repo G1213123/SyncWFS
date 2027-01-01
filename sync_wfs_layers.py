@@ -1,11 +1,14 @@
+import argparse
+import gzip
 import json
 import os
+import time
 import traceback
 from datetime import datetime, timezone
-import requests
+from urllib.parse import urlencode
 
-from collections import defaultdict
-import math
+import requests
+from requests.adapters import HTTPAdapter
 
 APP_DIR = os.path.abspath(os.environ.get("APP_DIR", os.path.dirname(os.path.abspath(__file__))))
 TMP_DIR = os.path.abspath(os.environ.get("TMP_DIR", "/tmp"))
@@ -16,10 +19,13 @@ WFS_BASE_URL = "https://portal.csdi.gov.hk/server/services/common/td_rcd_1638928
 
 # Approximate full Hong Kong extent in EPSG:4326
 HONG_KONG_BBOX = "22.13,113.82,22.58,114.52,urn:ogc:def:crs:EPSG::4326"
-ZOOM_LEVEL = 16
 
-REQUEST_TIMEOUT = 40000
-MAX_RETRIES = 3
+REQUEST_CONNECT_TIMEOUT = float(os.environ.get("WFS_CONNECT_TIMEOUT", "15"))
+REQUEST_READ_TIMEOUT = float(os.environ.get("WFS_READ_TIMEOUT", "120"))
+REQUEST_TIMEOUT = (REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT)
+DEFAULT_PAGE_SIZE = max(100, int(os.environ.get("WFS_PAGE_SIZE", "10000")))
+PLATE_PAGE_SIZE = max(50, int(os.environ.get("WFS_PLATE_PAGE_SIZE", "250")))
+MAX_ATTEMPTS = 5
 RETRY_BASE_SECONDS = 1.0
 
 LAYERS = [
@@ -77,6 +83,10 @@ LAYERS = [
 ]
 
 
+def utc_now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
 def ensure_output_dir():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -85,239 +95,207 @@ def layer_dirname(layer_name):
     return layer_name.replace(":", "_")
 
 
-def get_tile(lon, lat, zoom):
-    try:
-        lat_rad = math.radians(lat)
-        n = 2.0 ** zoom
-        x_tile = int((lon + 180.0) / 360.0 * n)
-        y_tile = int((1.0 - (math.asinh(math.tan(lat_rad)) / math.pi)) / 2.0 * n)
-        return x_tile, y_tile
-    except Exception:
-        return None, None
+def create_session(pool_maxsize=8):
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_maxsize, pool_maxsize=pool_maxsize)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({"Accept-Encoding": "gzip, deflate"})
+    return session
 
-def get_feature_bounds(geom):
-    if not geom or not geom.get("coordinates"):
-        return None
-    coords = geom["coordinates"]
-    bounds = [float("inf"), float("inf"), float("-inf"), float("-inf")]
-    
-    def process_coords(c):
-        if not c:
-            return
-        if isinstance(c[0], (int, float)):
-            x, y = c[0], c[1]
-            bounds[0] = min(bounds[0], x)
-            bounds[1] = min(bounds[1], y)
-            bounds[2] = max(bounds[2], x)
-            bounds[3] = max(bounds[3], y)
-            return
-        for child in c:
-            process_coords(child)
-            
-    process_coords(coords)
-    if bounds[0] == float("inf"):
-        return None
-    return bounds
 
-def request_layer(layer_name):
+def stream_layer_to_ndjson(layer_name, ndjson_path, session=None):
+    """Fetch a WFS layer page-by-page and stream features directly to NDJSON(.gz).
+
+    Avoids holding the full layer's Python object graph in RAM, writes gzip level-1
+    NDJSON when `ndjson_path` ends with `.gz` (~80% less Cloud Run /tmp RAM), and
+    avoids writing unused z16 GeoJSON tile copies.
+    """
+    owns_session = session is None
+    if owns_session:
+        session = create_session()
+
+    page_size = PLATE_PAGE_SIZE if "PLATE" in layer_name else DEFAULT_PAGE_SIZE
     start_index = 0
-    all_features = []
-    first_payload = None
+    total_features = 0
     consecutive_failures = 0
+    part_path = f"{ndjson_path}.part"
+    use_gzip = ndjson_path.endswith(".gz")
 
-    if "PLATE" in layer_name:
-        PAGE_SIZE = 100
-    else:
-        PAGE_SIZE = 10000
+    def open_output():
+        if use_gzip:
+            return gzip.open(part_path, "wt", encoding="utf-8", compresslevel=1)
+        return open(part_path, "w", encoding="utf-8", buffering=256 * 1024)
 
-    while True:
-        current_page_size = PAGE_SIZE
-        chunk_success = False
-        features_fetched_count = 0
-        
-        for attempt in range(1, 6):
-            if attempt == 3:
-                print(f"    - Downsizing page size to 10% for this chunk...")
-                current_page_size = max(1, int(PAGE_SIZE * 0.1))
-                
-            params = {
-                "service": "WFS",
-                "version": "2.0.0",
-                "request": "GetFeature",
-                "typeNames": layer_name,
-                "outputFormat": "GEOJSON",
-                "bbox": HONG_KONG_BBOX,
-                "count": current_page_size,
-                "startIndex": start_index,
-            }
-            
-            # Construct url string for logging purposes
-            req = requests.Request('GET', WFS_BASE_URL, params=params)
-            prepared = req.prepare()
-            if attempt == 1 or attempt == 3:
-                print(f"  - Requesting startIndex={start_index}, count={current_page_size} -> {prepared.url}")
-            
+    try:
+        with open_output() as out_file:
+            while True:
+                current_page_size = page_size
+                chunk_success = False
+                features_fetched_count = 0
+
+                for attempt in range(1, MAX_ATTEMPTS + 1):
+                    if attempt == 3:
+                        print("    - Downsizing page size to 10% for this chunk...", flush=True)
+                        current_page_size = max(1, int(page_size * 0.1))
+
+                    params = {
+                        "service": "WFS",
+                        "version": "2.0.0",
+                        "request": "GetFeature",
+                        "typeNames": layer_name,
+                        "outputFormat": "GEOJSON",
+                        "bbox": HONG_KONG_BBOX,
+                        "count": current_page_size,
+                        "startIndex": start_index,
+                    }
+
+                    if attempt in (1, 3):
+                        print(
+                            f"  - Requesting startIndex={start_index}, count={current_page_size} "
+                            f"-> {WFS_BASE_URL}?{urlencode(params)}",
+                            flush=True,
+                        )
+
+                    # Force a fresh connection on retries in case a pooled socket was dropped by CSDI.
+                    req_headers = {"Connection": "close"} if attempt >= 2 else None
+
+                    try:
+                        with session.get(
+                            WFS_BASE_URL,
+                            params=params,
+                            headers=req_headers,
+                            timeout=REQUEST_TIMEOUT,
+                        ) as response:
+                            response.raise_for_status()
+                            payload = response.json()
+
+                        features = payload.get("features") or []
+                        features_fetched_count = len(features)
+
+                        for feature in features:
+                            out_file.write(json.dumps(feature, ensure_ascii=False, separators=(",", ":")))
+                            out_file.write("\n")
+
+                        total_features += features_fetched_count
+                        del payload, features
+
+                        consecutive_failures = 0
+                        chunk_success = True
+                        break
+                    except Exception as err:
+                        print(
+                            f"    - Attempt {attempt}/{MAX_ATTEMPTS} failed for startIndex={start_index}. "
+                            f"Error: {err}",
+                            flush=True,
+                        )
+                        if attempt < MAX_ATTEMPTS:
+                            delay = min(16.0, RETRY_BASE_SECONDS * (2 ** (attempt - 1)))
+                            time.sleep(delay)
+
+                if chunk_success:
+                    if features_fetched_count < current_page_size:
+                        break
+                else:
+                    print(
+                        f"  - WARNING: All {MAX_ATTEMPTS} attempts failed for startIndex={start_index}. "
+                        f"Skipping chunk.",
+                        flush=True,
+                    )
+                    consecutive_failures += 1
+                    if consecutive_failures >= 5:
+                        print(
+                            f"  - WARNING: Aborting layer pagination due to {consecutive_failures} "
+                            f"consecutive skipping failures.",
+                            flush=True,
+                        )
+                        break
+
+                start_index += current_page_size
+
+        os.replace(part_path, ndjson_path)
+    except Exception:
+        if os.path.exists(part_path):
             try:
-                response = requests.get(WFS_BASE_URL, params=params, timeout=REQUEST_TIMEOUT)
-                response.raise_for_status()
-                payload = response.json()
-                
-                if first_payload is None:
-                    first_payload = payload
-                    
-                features = payload.get("features", [])
-                features_fetched_count = len(features)
-                all_features.extend(features)
-                
-                consecutive_failures = 0
-                chunk_success = True
-                break  # successfully fetched, break attempt loop
-            except Exception as e:
-                print(f"    - Attempt {attempt}/5 failed for startIndex={start_index}. Error: {e}")
-                if attempt < 5:
-                    import time
-                    time.sleep(2)
-        
-        if chunk_success:
-            if features_fetched_count < current_page_size:
-                break
-        else:
-            print(f"  - WARNING: All 5 attempts failed for startIndex={start_index}. Skipping chunk.")
-            consecutive_failures += 1
-            if consecutive_failures >= 5:
-                print(f"  - WARNING: Aborting layer pagination due to {consecutive_failures} consecutive skipping failures.")
-                break
-            
-        start_index += current_page_size
-        
-    if first_payload:
-        first_payload["features"] = all_features
-    return first_payload or {"type": "FeatureCollection", "features": all_features}
+                os.remove(part_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        if owns_session:
+            session.close()
+
+    return total_features
 
 
-def download_layer(layer_name):
-    print(f"Syncing {layer_name}...")
-    
+def download_layer(layer_name, session=None):
+    print(f"Syncing {layer_name}...", flush=True)
+    ensure_output_dir()
+
     layer_dir = os.path.join(OUTPUT_DIR, layer_dirname(layer_name))
     os.makedirs(layer_dir, exist_ok=True)
-    
-    payload = request_layer(layer_name)
-    features = payload.get("features", [])
-    total_seen = len(features)
-    print(f"  - Downloaded {total_seen} features")
 
-    # Save full raw data
-    raw_path = os.path.join(layer_dir, "raw.json")
-    with open(raw_path, "w", encoding="utf-8") as raw_file:
-        json.dump(payload, raw_file, ensure_ascii=False)
-    
-    # Store features per tile
-    tiles = defaultdict(list)
-    
-    for feature in features:
-        geom = feature.get("geometry")
-        bounds = get_feature_bounds(geom)
-        if not bounds:
-            continue
-            
-        min_lon, min_lat, max_lon, max_lat = bounds
-        
-        # calculate tiles that this bounds overlaps
-        # SW corner
-        min_x, max_y = get_tile(min_lon, min_lat, ZOOM_LEVEL)
-        # NE corner
-        max_x, min_y = get_tile(max_lon, max_lat, ZOOM_LEVEL)
-        
-        if min_x is None or min_y is None:
-            continue
-            
-        for x in range(min_x, max_x + 1):
-            for y in range(min_y, max_y + 1):
-                tiles[(x, y)].append(feature)
-
-    crs = payload.get("crs")
-    
-    saved_chunks = 0
-    for (x, y), tile_features in tiles.items():
-        collection = {
-            "type": "FeatureCollection",
-            "features": tile_features,
-        }
-        if crs:
-            collection["crs"] = crs
-            
-        output_path = os.path.join(layer_dir, f"{x}_{y}.json")
-        with open(output_path, "w", encoding="utf-8") as out_file:
-            json.dump(collection, out_file, ensure_ascii=False)
-        saved_chunks += 1
-
-    # Release the layer's feature and tile references before processing the next layer.
-    del payload, features, tiles
+    ndjson_path = os.path.join(layer_dir, "raw.ndjson.gz")
+    total_seen = stream_layer_to_ndjson(layer_name, ndjson_path, session=session)
+    size_kib = os.path.getsize(ndjson_path) / 1024 if os.path.exists(ndjson_path) else 0.0
+    print(f"  - Downloaded {total_seen} features ({size_kib:.1f} KiB gzipped)", flush=True)
 
     return {
         "layer": layer_name,
+        "layerDirName": layer_dirname(layer_name),
         "featureCount": total_seen,
-        "chunks": saved_chunks,
+        "rawPath": ndjson_path,
         "dir": os.path.relpath(layer_dir, BASE_DIR).replace("\\", "/"),
     }
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Download CSDI WFS layers to compact NDJSON.")
+    parser.add_argument("--layer", help="Sync only a single WFS layer (e.g. csdi:DTAD_PS_ANNO)")
+    args = parser.parse_args()
+
     ensure_output_dir()
+    started_at = utc_now_iso()
+    print(f"WFS sync started at {started_at}", flush=True)
 
-    started_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat() + "Z"
-    print(f"WFS sync started at {started_at}")
-
-    layer_results_path = os.path.join(OUTPUT_DIR, "layer_results.jsonl")
-    with open(layer_results_path, "w", encoding="utf-8"):
-        pass
-
+    target_layers = [args.layer] if args.layer else LAYERS
     successful_layers = 0
+    layer_results = []
     failures = []
 
-    for layer_name in LAYERS:
-        try:
-            result = download_layer(layer_name)
-            with open(layer_results_path, "a", encoding="utf-8") as result_file:
-                result_file.write(json.dumps(result, ensure_ascii=False) + "\n")
-            del result
-            successful_layers += 1
-        except Exception as err:
-            print(f"\n[!] ERROR in {layer_name} [!]")
-            traceback.print_exc()
-            failures.append({"layer": layer_name, "error": str(err)})
+    with create_session() as session:
+        for layer_name in target_layers:
+            try:
+                result = download_layer(layer_name, session=session)
+                layer_results.append(result)
+                successful_layers += 1
+            except Exception as err:
+                print(f"\n[!] ERROR in {layer_name} [!]", flush=True)
+                traceback.print_exc()
+                failures.append({"layer": layer_name, "error": str(err)})
 
-    finished_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat() + "Z"
-    with open(METADATA_PATH, "w", encoding="utf-8") as meta_file:
-        meta_file.write("{\n")
-        meta_file.write(f'  "generatedAt": {json.dumps(finished_at)},\n')
-        meta_file.write(f'  "source": {json.dumps(WFS_BASE_URL)},\n')
-        meta_file.write(f'  "bbox": {json.dumps(HONG_KONG_BBOX)},\n')
-        meta_file.write('  "layers": [\n')
+    finished_at = utc_now_iso()
+    if not args.layer:
+        metadata = {
+            "generatedAt": finished_at,
+            "source": WFS_BASE_URL,
+            "bbox": HONG_KONG_BBOX,
+            "layers": layer_results,
+            "failures": failures,
+        }
+        with open(METADATA_PATH, "w", encoding="utf-8") as meta_file:
+            json.dump(metadata, meta_file, ensure_ascii=False, indent=2)
+            meta_file.write("\n")
 
-        first_layer = True
-        with open(layer_results_path, "r", encoding="utf-8") as result_file:
-            for line in result_file:
-                if not first_layer:
-                    meta_file.write(",\n")
-                meta_file.write(f"    {line.rstrip()}")
-                first_layer = False
-
-        meta_file.write("\n  ],\n")
-        meta_file.write(f'  "failures": {json.dumps(failures, ensure_ascii=False, indent=2)}\n')
-        meta_file.write("}\n")
-
-    os.remove(layer_results_path)
-
-    print(f"WFS sync finished at {finished_at}")
-    print(f"Layers succeeded: {successful_layers}")
-    print(f"Layers failed: {len(failures)}")
+    print(f"WFS sync finished at {finished_at}", flush=True)
+    print(f"Layers succeeded: {successful_layers}", flush=True)
+    print(f"Layers failed: {len(failures)}", flush=True)
 
     if failures:
-        print("\n--- FAILED LAYERS SUMMARY ---")
-        for f in failures:
-            print(f"- {f['layer']}: {f['error']}")
-        print("-----------------------------\n")
+        print("\n--- FAILED LAYERS SUMMARY ---", flush=True)
+        for failure in failures:
+            print(f"- {failure['layer']}: {failure['error']}", flush=True)
+        print("-----------------------------\n", flush=True)
         raise SystemExit(1)
 
 

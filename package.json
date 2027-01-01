@@ -1,7 +1,7 @@
 {
   "private": true,
   "scripts": {
-    "build-tiles": "node app/build_vector_tiles.js",
+    "build-tiles": "node build_vector_tiles.js",
     "build-image": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\build_image.ps1",
     "test-manifest-gcs": "node test_manifest_gcs.js"
   },
