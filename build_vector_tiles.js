@@ -173,11 +173,28 @@ async function removeDirContents(dirPath) {
   await fs.rm(dirPath, { recursive: true, force: true });
 }
 
-async function* iterateInputFeatures(layerWfsDir) {
-  const ndjsonPath = path.join(layerWfsDir, 'raw.ndjson');
-  if (await fileExists(ndjsonPath)) {
-    const rs = fsSync.createReadStream(ndjsonPath, { encoding: 'utf8', highWaterMark: 256 * 1024 });
-    const rl = readline.createInterface({ input: rs, crlfDelay: Infinity });
+async function resolveInputFile(layerWfsDir) {
+  for (const name of ['raw.ndjson.gz', 'raw.ndjson', 'raw.json']) {
+    const candidate = path.join(layerWfsDir, name);
+    if (await fileExists(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function* iterateInputFeatures(inputPath) {
+  if (inputPath.endsWith('.ndjson.gz') || inputPath.endsWith('.ndjson')) {
+    const isGzipped = inputPath.endsWith('.gz');
+    const rs = fsSync.createReadStream(inputPath, { highWaterMark: 256 * 1024 });
+    const lineStream = isGzipped ? zlib.createGunzip() : rs;
+    if (isGzipped) {
+      rs.on('error', (err) => lineStream.destroy(err));
+      rs.pipe(lineStream);
+    } else {
+      rs.setEncoding('utf8');
+    }
+    const rl = readline.createInterface({ input: lineStream, crlfDelay: Infinity });
     try {
       for await (const line of rl) {
         if (!line) continue;
@@ -191,12 +208,15 @@ async function* iterateInputFeatures(layerWfsDir) {
       }
     } finally {
       rl.close();
+      if (isGzipped) {
+        lineStream.destroy();
+      }
       rs.destroy();
     }
     return;
   }
 
-  const rawJsonPath = path.join(layerWfsDir, 'raw.json');
+  const rawJsonPath = inputPath;
   if (!(await fileExists(rawJsonPath))) {
     return;
   }
@@ -281,10 +301,9 @@ async function writeTilePbf({
 
 async function buildLayerTiles(layerDirName, minZoom, maxZoom, buildDateOverride) {
   const layerWfsDir = path.join(WFS_DIR, layerDirName);
-  const hasNdjson = await fileExists(path.join(layerWfsDir, 'raw.ndjson'));
-  const hasRawJson = await fileExists(path.join(layerWfsDir, 'raw.json'));
-  if (!hasNdjson && !hasRawJson) {
-    return { skipped: true, reason: 'missing raw.ndjson/raw.json', layerDirName };
+  const inputPath = await resolveInputFile(layerWfsDir);
+  if (!inputPath) {
+    return { skipped: true, reason: 'missing raw.ndjson.gz/raw.ndjson/raw.json', layerDirName };
   }
 
   const typeName = typeNameFromDirName(layerDirName);
@@ -331,7 +350,7 @@ async function buildLayerTiles(layerDirName, minZoom, maxZoom, buildDateOverride
     spilled = true;
   }
 
-  for await (const { feature, rawLine } of iterateInputFeatures(layerWfsDir)) {
+  for await (const { feature, rawLine } of iterateInputFeatures(inputPath)) {
     stats.featureCount += 1;
     const geomType = feature && feature.geometry && feature.geometry.type
       ? feature.geometry.type
@@ -397,6 +416,11 @@ async function buildLayerTiles(layerDirName, minZoom, maxZoom, buildDateOverride
   if (spilled && pendingWrites.size > 0) {
     await flushPendingWrites(pendingWrites, tmpLayerDir);
     pendingWriteBytes = 0;
+  }
+
+  // Free raw input file from /tmp (tmpfs RAM) before writing .pbf tiles.
+  if (process.env.MVT_DELETE_INPUT_AFTER_READ === '1') {
+    await fs.unlink(inputPath).catch(() => {});
   }
 
   if (stats.featureCount === 0) {

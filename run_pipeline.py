@@ -158,6 +158,7 @@ def build_layer_mvt(layer_dir_name, build_date):
     env = os.environ.copy()
     env["MVT_BUILD_DATE"] = build_date
     env["GCS_GZIP_TILES"] = "1" if GCS_GZIP_TILES else "0"
+    env["MVT_DELETE_INPUT_AFTER_READ"] = "1"
 
     subprocess.run(command, cwd=APP_DIR, env=env, check=True)
 

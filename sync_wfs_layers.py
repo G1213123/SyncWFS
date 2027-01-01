@@ -1,4 +1,5 @@
 import argparse
+import gzip
 import json
 import os
 import time
@@ -22,6 +23,8 @@ HONG_KONG_BBOX = "22.13,113.82,22.58,114.52,urn:ogc:def:crs:EPSG::4326"
 REQUEST_CONNECT_TIMEOUT = float(os.environ.get("WFS_CONNECT_TIMEOUT", "15"))
 REQUEST_READ_TIMEOUT = float(os.environ.get("WFS_READ_TIMEOUT", "120"))
 REQUEST_TIMEOUT = (REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT)
+DEFAULT_PAGE_SIZE = max(100, int(os.environ.get("WFS_PAGE_SIZE", "10000")))
+PLATE_PAGE_SIZE = max(50, int(os.environ.get("WFS_PLATE_PAGE_SIZE", "250")))
 MAX_ATTEMPTS = 5
 RETRY_BASE_SECONDS = 1.0
 
@@ -102,23 +105,30 @@ def create_session(pool_maxsize=8):
 
 
 def stream_layer_to_ndjson(layer_name, ndjson_path, session=None):
-    """Fetch a WFS layer page-by-page and stream features directly to NDJSON.
+    """Fetch a WFS layer page-by-page and stream features directly to NDJSON(.gz).
 
-    Avoids holding the full layer's Python object graph in RAM and avoids
-    writing unused z16 GeoJSON tile copies into Cloud Run's in-memory /tmp.
+    Avoids holding the full layer's Python object graph in RAM, writes gzip level-1
+    NDJSON when `ndjson_path` ends with `.gz` (~80% less Cloud Run /tmp RAM), and
+    avoids writing unused z16 GeoJSON tile copies.
     """
     owns_session = session is None
     if owns_session:
         session = create_session()
 
-    page_size = 100 if "PLATE" in layer_name else 10000
+    page_size = PLATE_PAGE_SIZE if "PLATE" in layer_name else DEFAULT_PAGE_SIZE
     start_index = 0
     total_features = 0
     consecutive_failures = 0
     part_path = f"{ndjson_path}.part"
+    use_gzip = ndjson_path.endswith(".gz")
+
+    def open_output():
+        if use_gzip:
+            return gzip.open(part_path, "wt", encoding="utf-8", compresslevel=1)
+        return open(part_path, "w", encoding="utf-8", buffering=256 * 1024)
 
     try:
-        with open(part_path, "w", encoding="utf-8", buffering=256 * 1024) as out_file:
+        with open_output() as out_file:
             while True:
                 current_page_size = page_size
                 chunk_success = False
@@ -147,8 +157,16 @@ def stream_layer_to_ndjson(layer_name, ndjson_path, session=None):
                             flush=True,
                         )
 
+                    # Force a fresh connection on retries in case a pooled socket was dropped by CSDI.
+                    req_headers = {"Connection": "close"} if attempt >= 2 else None
+
                     try:
-                        with session.get(WFS_BASE_URL, params=params, timeout=REQUEST_TIMEOUT) as response:
+                        with session.get(
+                            WFS_BASE_URL,
+                            params=params,
+                            headers=req_headers,
+                            timeout=REQUEST_TIMEOUT,
+                        ) as response:
                             response.raise_for_status()
                             payload = response.json()
 
@@ -217,9 +235,10 @@ def download_layer(layer_name, session=None):
     layer_dir = os.path.join(OUTPUT_DIR, layer_dirname(layer_name))
     os.makedirs(layer_dir, exist_ok=True)
 
-    ndjson_path = os.path.join(layer_dir, "raw.ndjson")
+    ndjson_path = os.path.join(layer_dir, "raw.ndjson.gz")
     total_seen = stream_layer_to_ndjson(layer_name, ndjson_path, session=session)
-    print(f"  - Downloaded {total_seen} features", flush=True)
+    size_kib = os.path.getsize(ndjson_path) / 1024 if os.path.exists(ndjson_path) else 0.0
+    print(f"  - Downloaded {total_seen} features ({size_kib:.1f} KiB gzipped)", flush=True)
 
     return {
         "layer": layer_name,
